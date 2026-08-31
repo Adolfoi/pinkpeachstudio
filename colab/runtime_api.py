@@ -12,6 +12,7 @@ import io
 import os
 import re
 import shutil
+import signal
 import tempfile
 import threading
 import time
@@ -21,6 +22,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import soundfile as sf
 import torch
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
@@ -118,6 +120,7 @@ class LineState:
     duration: float | None = None
     error: str | None = None
     path: Path | None = None
+    ogg_path: Path | None = None
 
     def public(self) -> dict:
         result: dict = {"id": self.id, "status": self.status}
@@ -186,6 +189,20 @@ def _wav_bytes(audio: torch.Tensor, sample_rate: int) -> bytes:
     return buffer.getvalue()
 
 
+
+def save_ogg(path: Path, audio: torch.Tensor, sample_rate: int) -> None:
+    """wav と併せて Ogg Vorbis を書く。
+
+    RPGツクールなど ogg しか受け付けない環境があるため、生成時に両方を作る。
+    エンコードは soundfile（libsndfile / BSD）が行う。ffmpeg は
+    GPL/LGPL の配布条件が製品に及ぶため使わない。
+    """
+    samples = audio.detach().to(torch.float32).cpu().numpy()
+    if samples.ndim > 1:
+        samples = samples.squeeze()
+    sf.write(str(path), samples, sample_rate, format="OGG", subtype="VORBIS")
+
+
 def _sample(text: str, caption: str, seed: int, settings: VoiceSettings):
     return _runtime().synthesize(
         SamplingRequest(
@@ -229,6 +246,13 @@ def _run_job(job: Job, request: GenerateRequest) -> None:
                 path = job.root / f"{filename}__{item.id}.wav"
                 save_wav(path, result.audio, result.sample_rate)
                 state.path = path
+                # ogg が作れなくても wav は使えるので、失敗しても行は完了扱いにする
+                try:
+                    ogg_path = path.with_suffix(".ogg")
+                    save_ogg(ogg_path, result.audio, result.sample_rate)
+                    state.ogg_path = ogg_path
+                except Exception:
+                    state.ogg_path = None
                 state.duration = float(result.audio.shape[-1]) / float(result.sample_rate)
                 state.status = "done"
             except Exception as exc:  # keep the rest of a large batch resumable
@@ -354,14 +378,33 @@ def generation_status(job_id: str) -> dict:
     return _job(job_id).public()
 
 
+@app.post("/shutdown")
+def shutdown() -> dict:
+    """ランタイムを止める。
+
+    利用者が明示的に終了したときだけ呼ばれる。先に応答を返してから
+    自分に SIGTERM を送る。そうしないとアプリ側が「終了したのか
+    落ちたのか」を区別できない。トンネルと Colab ランタイムの解放は
+    ノートブック側が uvicorn の終了を待って行う。
+    """
+    threading.Timer(0.4, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+    return {"ok": True}
+
+
 @app.get("/download/{job_id}/{line_id}")
-def download_line(job_id: str, line_id: str):
+def download_line(job_id: str, line_id: str, format: str = "wav"):
     job = _job(job_id)
     line = job.lines.get(line_id)
     if line is None:
         raise HTTPException(status_code=404, detail="line not found")
     if line.status != "done" or line.path is None or not line.path.is_file():
         raise HTTPException(status_code=409, detail="line is not ready")
+    if format == "ogg":
+        if line.ogg_path is None or not line.ogg_path.exists():
+            raise HTTPException(status_code=404, detail="ogg is not available for this line")
+        return FileResponse(line.ogg_path, media_type="audio/ogg", filename=line.ogg_path.name)
+    if format != "wav":
+        raise HTTPException(status_code=400, detail="format must be wav or ogg")
     return FileResponse(line.path, media_type="audio/wav", filename=line.path.name)
 
 
